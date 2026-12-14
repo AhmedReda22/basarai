@@ -1,11 +1,12 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Check, Eye, EyeOff, ImagePlus, KeyRound, Palette } from 'lucide-react'
-import { isClerkAPIResponseError } from '@clerk/nextjs/errors'
 import { useSignIn } from '@clerk/nextjs'
+import type { SetActiveNavigate } from '@clerk/nextjs/types'
+import { clerkMessage } from '@/lib/clerk-errors'
 import { AuthShell } from '@/components/auth/auth-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,16 +23,11 @@ import {
 
 type LoginMethod = 'password' | 'link'
 
-function clerkMessage(err: unknown): string {
-  if (isClerkAPIResponseError(err) && err.errors[0]?.longMessage) {
-    return err.errors[0].longMessage
-  }
-  return 'Something went wrong. Please try again.'
-}
-
 export default function LoginPage() {
   const router = useRouter()
-  const { isLoaded, signIn, setActive } = useSignIn()
+  // Core 3 (Clerk "future" API): signIn is null until Clerk has loaded, and
+  // each step returns { error } instead of throwing.
+  const { signIn } = useSignIn()
   const [method, setMethod] = useState<LoginMethod>('password')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -39,30 +35,38 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [checkingInbox, setCheckingInbox] = useState(false)
-  const cancelFlowRef = useRef<(() => void) | null>(null)
 
-  useEffect(() => {
-    return () => {
-      cancelFlowRef.current?.()
+  // Device Trust and session tasks are off for this app, so a pending task
+  // is unexpected: surface it instead of navigating into a half-signed-in state.
+  const navigate: SetActiveNavigate = async ({ session, decorateUrl }) => {
+    if (session?.currentTask) {
+      setError('Unable to complete sign-in. Please try again.')
+      return
     }
-  }, [])
+    const url = decorateUrl('/brands')
+    if (url.startsWith('http')) {
+      window.location.href = url
+    } else {
+      router.push(url)
+      router.refresh()
+    }
+  }
 
   async function handlePassword(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
-    if (!isLoaded || !signIn || !setActive) return
+    if (!signIn) return
     setLoading(true)
 
     try {
-      const result = await signIn.create({
-        identifier: email,
-        password,
-        strategy: 'password',
-      })
-      if (result.status === 'complete' && result.createdSessionId) {
-        await setActive({ session: result.createdSessionId })
-        router.push('/brands')
-        router.refresh()
+      const { error: passwordError } = await signIn.password({ emailAddress: email, password })
+      if (passwordError) {
+        setError(clerkMessage(passwordError))
+        return
+      }
+      if (signIn.status === 'complete') {
+        const { error: finalizeError } = await signIn.finalize({ navigate })
+        if (finalizeError) setError(clerkMessage(finalizeError))
         return
       }
       setError('Unable to complete sign-in. Please try again.')
@@ -76,47 +80,42 @@ export default function LoginPage() {
   async function handleMagicLink(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
-    if (!isLoaded || !signIn || !setActive) return
+    if (!signIn) return
     setLoading(true)
-    cancelFlowRef.current?.()
 
     try {
-      const { startEmailLinkFlow, cancelEmailLinkFlow } = signIn.createEmailLinkFlow()
-      cancelFlowRef.current = cancelEmailLinkFlow
-
-      const created = await signIn.create({ identifier: email })
-      const emailLinkFactor = created.supportedFirstFactors?.find(
-        (factor): factor is Extract<typeof factor, { strategy: 'email_link' }> =>
-          factor.strategy === 'email_link',
-      )
-      if (!emailLinkFactor) {
-        setError('Email link sign-in is not available for this account.')
-        setLoading(false)
+      const { error: sendError } = await signIn.emailLink.sendLink({
+        emailAddress: email,
+        verificationUrl: `${window.location.origin}/auth/verify`,
+      })
+      if (sendError) {
+        setError(clerkMessage(sendError))
         return
       }
 
       setCheckingInbox(true)
       setLoading(false)
 
-      const attempt = await startEmailLinkFlow({
-        emailAddressId: emailLinkFactor.emailAddressId,
-        redirectUrl: `${window.location.origin}/auth/verify`,
-      })
-
-      if (
-        attempt.firstFactorVerification.status === 'verified' &&
-        attempt.status === 'complete' &&
-        attempt.createdSessionId
-      ) {
-        await setActive({ session: attempt.createdSessionId })
-        router.push('/brands')
-        router.refresh()
+      // Resolves once the link is opened (in this browser) or expires.
+      const { error: waitError } = await signIn.emailLink.waitForVerification()
+      if (waitError) {
+        setCheckingInbox(false)
+        setError(clerkMessage(waitError))
         return
       }
 
-      if (attempt.firstFactorVerification.status === 'expired') {
+      const status = signIn.emailLink.verification?.status
+      if (status === 'expired') {
         setCheckingInbox(false)
         setError('The email link has expired. Request a new one.')
+        return
+      }
+      if (signIn.status === 'complete') {
+        const { error: finalizeError } = await signIn.finalize({ navigate })
+        if (finalizeError) {
+          setCheckingInbox(false)
+          setError(clerkMessage(finalizeError))
+        }
         return
       }
 
@@ -220,7 +219,7 @@ export default function LoginPage() {
               )}
             </CardContent>
             <CardFooter className="flex flex-col gap-4">
-              <Button type="submit" size="lg" className="w-full" disabled={loading || !isLoaded}>
+              <Button type="submit" size="lg" className="w-full" disabled={loading || !signIn}>
                 {loading
                   ? method === 'password'
                     ? 'Logging in…'

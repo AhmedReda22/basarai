@@ -1,11 +1,12 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { ArrowLeft, Check, ImagePlus, KeyRound, Palette } from 'lucide-react'
-import { isClerkAPIResponseError } from '@clerk/nextjs/errors'
 import { useSignUp } from '@clerk/nextjs'
+import type { SetActiveNavigate } from '@clerk/nextjs/types'
+import { clerkMessage } from '@/lib/clerk-errors'
 import { AuthShell } from '@/components/auth/auth-shell'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -19,60 +20,78 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 
-function clerkMessage(err: unknown): string {
-  if (isClerkAPIResponseError(err) && err.errors[0]?.longMessage) {
-    return err.errors[0].longMessage
-  }
-  return 'Something went wrong. Please try again.'
-}
-
 export default function SignUpPage() {
   const router = useRouter()
-  const { isLoaded, signUp, setActive } = useSignUp()
+  // Core 3 (Clerk "future" API): signUp is null until Clerk has loaded, and
+  // each step returns { error } instead of throwing.
+  const { signUp } = useSignUp()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState(false)
   const [loading, setLoading] = useState(false)
-  const cancelFlowRef = useRef<(() => void) | null>(null)
 
-  useEffect(() => {
-    return () => {
-      cancelFlowRef.current?.()
+  // Session tasks are off for this app, so a pending task is unexpected.
+  const navigate: SetActiveNavigate = async ({ session, decorateUrl }) => {
+    if (session?.currentTask) {
+      setSuccess(false)
+      setError('Unable to complete sign-up. Please try again.')
+      return
     }
-  }, [])
+    const url = decorateUrl('/brands')
+    if (url.startsWith('http')) {
+      window.location.href = url
+    } else {
+      router.push(url)
+      router.refresh()
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
-    if (!isLoaded || !signUp || !setActive) return
+    if (!signUp) return
     setLoading(true)
-    cancelFlowRef.current?.()
 
     try {
-      await signUp.create({
-        emailAddress: email,
-        password,
-      })
+      const { error: createError } = await signUp.password({ emailAddress: email, password })
+      if (createError) {
+        setError(clerkMessage(createError))
+        setLoading(false)
+        return
+      }
 
-      const { startEmailLinkFlow, cancelEmailLinkFlow } = signUp.createEmailLinkFlow()
-      cancelFlowRef.current = cancelEmailLinkFlow
+      const { error: sendError } = await signUp.verifications.sendEmailLink({
+        verificationUrl: `${window.location.origin}/auth/verify`,
+      })
+      if (sendError) {
+        setError(clerkMessage(sendError))
+        setLoading(false)
+        return
+      }
 
       setSuccess(true)
       setLoading(false)
 
-      const attempt = await startEmailLinkFlow({
-        redirectUrl: `${window.location.origin}/auth/verify`,
-      })
+      // Resolves once the link is opened (in this browser) or expires.
+      const { error: waitError } = await signUp.verifications.waitForEmailLinkVerification()
+      if (waitError) {
+        setSuccess(false)
+        setError(clerkMessage(waitError))
+        return
+      }
 
-      if (
-        attempt.verifications.emailAddress.status === 'verified' &&
-        attempt.status === 'complete' &&
-        attempt.createdSessionId
-      ) {
-        await setActive({ session: attempt.createdSessionId })
-        router.push('/brands')
-        router.refresh()
+      if (signUp.verifications.emailLinkVerification?.status === 'expired') {
+        setSuccess(false)
+        setError('The email link has expired. Sign up again to get a new one.')
+        return
+      }
+      if (signUp.status === 'complete') {
+        const { error: finalizeError } = await signUp.finalize({ navigate })
+        if (finalizeError) {
+          setSuccess(false)
+          setError(clerkMessage(finalizeError))
+        }
       }
     } catch (err) {
       setSuccess(false)
@@ -157,15 +176,15 @@ export default function SignUpPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
-                  minLength={8}
+                  minLength={15}
                   autoComplete="new-password"
                 />
-                <p className="text-[12px] text-muted-foreground">At least 8 characters.</p>
+                <p className="text-[12px] text-muted-foreground">At least 15 characters.</p>
               </div>
               <div id="clerk-captcha" />
             </CardContent>
             <CardFooter className="flex flex-col gap-4">
-              <Button type="submit" size="lg" className="w-full" disabled={loading || !isLoaded}>
+              <Button type="submit" size="lg" className="w-full" disabled={loading || !signUp}>
                 {loading ? 'Creating account…' : 'Sign up'}
               </Button>
               <p className="text-center text-[12px] text-muted-foreground">
